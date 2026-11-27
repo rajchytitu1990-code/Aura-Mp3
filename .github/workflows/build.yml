@@ -1,1 +1,186 @@
 
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Create Android app
+        run: |
+          mkdir www && cp index.html www/index.html
+          npm init -y
+          npm i @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap init Aura com.aura.player --web-dir www
+          npx cap add android
+          D=android/app/src/main/java/com/aura/player
+          cat > $D/FolderPlugin.java <<'JAVA_EOF'
+          package com.aura.player;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.DocumentsContract;
+          import androidx.activity.result.ActivityResult;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.ActivityCallback;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "Folder")
+          public class FolderPlugin extends Plugin {
+
+            @PluginMethod
+            public void pickFolder(PluginCall call) {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+              startActivityForResult(call, i, "folderResult");
+            }
+
+            @ActivityCallback
+            private void folderResult(PluginCall call, ActivityResult result) {
+              if (call == null) return;
+              if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+                call.reject("cancelled");
+                return;
+              }
+              final Uri tree = result.getData().getData();
+              try {
+                getContext().getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              } catch (Exception e) {
+              }
+              scanAsync(call, tree);
+            }
+
+            @PluginMethod
+            public void scanTree(PluginCall call) {
+              String t = call.getString("tree");
+              if (t == null) {
+                call.reject("no tree");
+                return;
+              }
+              scanAsync(call, Uri.parse(t));
+            }
+
+            private void scanAsync(final PluginCall call, final Uri tree) {
+              new Thread(() -> {
+                JSArray arr = new JSArray();
+                try {
+                  scan(tree, DocumentsContract.getTreeDocumentId(tree), arr, 0);
+                } catch (Exception e) {
+                }
+                JSObject o = new JSObject();
+                o.put("tree", tree.toString());
+                o.put("files", arr);
+                call.resolve(o);
+              }).start();
+            }
+
+            private void scan(Uri tree, String docId, JSArray out, int depth) {
+              if (depth > 8) return;
+              Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+              Cursor c = null;
+              try {
+                c = getContext().getContentResolver().query(
+                  children,
+                  new String[] {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                  },
+                  null, null, null);
+                if (c == null) return;
+                while (c.moveToNext()) {
+                  String id = c.getString(0);
+                  String name = c.getString(1);
+                  String mime = c.getString(2);
+                  if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    scan(tree, id, out, depth + 1);
+                  } else if ((mime != null && mime.startsWith("audio/")) || (name != null && name.toLowerCase().matches(".*\\.(mp3|m4a|aac|wav|flac|ogg|opus)$"))) {
+                    JSObject f = new JSObject();
+                    f.put("name", name);
+                    f.put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
+                    out.put(f);
+                  }
+                }
+              } finally {
+                if (c != null) c.close();
+              }
+            }
+
+            @PluginMethod
+            public void prepare(PluginCall call) {
+              final String u = call.getString("uri");
+              final String ext = call.getString("ext", "mp3").replaceAll("[^A-Za-z0-9]", "");
+              if (u == null) {
+                call.reject("no uri");
+                return;
+              }
+              new Thread(() -> {
+                try {
+                  File dir = new File(getContext().getCacheDir(), "play");
+                  dir.mkdirs();
+                  File out = new File(dir, "t" + Math.abs(u.hashCode()) + "." + ext);
+                  File[] old = dir.listFiles();
+                  if (old != null) {
+                    for (File f : old) {
+                      if (!f.equals(out)) f.delete();
+                    }
+                  }
+                  if (!out.exists()) {
+                    InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(u));
+                    OutputStream os = new FileOutputStream(out);
+                    byte[] b = new byte[65536];
+                    int n;
+                    while ((n = in.read(b)) > 0) os.write(b, 0, n);
+                    os.close();
+                    in.close();
+                  }
+                  JSObject o = new JSObject();
+                  o.put("path", "file://" + out.getAbsolutePath());
+                  call.resolve(o);
+                } catch (Exception e) {
+                  call.reject("copy failed");
+                }
+              }).start();
+            }
+          }
+          JAVA_EOF
+          cat > $D/MainActivity.java <<'JAVA_EOF'
+          package com.aura.player;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(FolderPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          JAVA_EOF
+          npx cap sync android
+      - name: Build debug APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aura-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
